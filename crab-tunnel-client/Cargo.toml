@@ -5,8 +5,9 @@ edition = "2021"
 
 [dependencies]
 crab-tunnel-core = { path = "../crab-tunnel-core" }
-tokio = { version = "1", features = ["net", "time", "macros", "sync", "rt"] }
+tokio = { version = "1", features = ["net", "time", "macros", "sync", "rt", "io-util", "io-std"] }
 tracing = "0.1"
+anyhow = "1"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
