@@ -73,8 +73,16 @@ impl RendezvousServer {
                     }
                 }
                 Err(e) => {
-                    error!("Error receiving datagram: {e}");
-                    break;
+                    let kind = e.kind();
+                    if kind == std::io::ErrorKind::ConnectionReset
+                        || kind == std::io::ErrorKind::ConnectionRefused
+                        || kind == std::io::ErrorKind::NotConnected
+                    {
+                        debug!("Ignoring transient recv error: {e}");
+                    } else {
+                        error!("Fatal error receiving datagram: {e}");
+                        break;
+                    }
                 }
             }
         }

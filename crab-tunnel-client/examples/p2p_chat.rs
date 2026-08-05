@@ -3,8 +3,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::AsyncBufReadExt;
 use tokio::net::UdpSocket;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
+use crab_tunnel_core::protocol::Message;
 use crab_tunnel_client::HolePunchClient;
 
 #[tokio::main]
@@ -29,36 +30,58 @@ async fn main() -> anyhow::Result<()> {
     let client = HolePunchClient::connect(server_addr, Some("0.0.0.0:0".parse().unwrap())).await?;
     client.register(my_id).await?;
 
-    let (peer_id, peer_addr) = match target_id {
+    match target_id {
         Some(target) => {
             info!("Connecting to \"{target}\"...");
             let addr = client.connect_to_peer(target).await?;
-            let punched = client.punch_to(addr).await?;
-            info!("Direct connection to \"{target}\" at {punched}");
-            (target.to_string(), punched)
+            let peer_id = target.to_string();
+            try_direct_or_relay(client, &peer_id, addr).await?;
         }
         None => {
             info!("Waiting for incoming connection...");
             let incoming = client.accept_incoming().await?;
-            let punched = client.punch_to(incoming.peer_addr).await?;
-            info!("Connected to \"{}\" at {punched}", incoming.peer_id);
-            (incoming.peer_id, punched)
+            try_direct_or_relay(client, &incoming.peer_id, incoming.peer_addr).await?;
         }
-    };
+    }
 
-    let socket = client.socket();
-    println!("--- Chat with {peer_id} at {peer_addr} (type and press Enter) ---");
-
-    let recv_handle = tokio::spawn(recv_loop(socket.clone()));
-    let send_handle = tokio::spawn(send_loop(socket, peer_addr));
-
-    let (r1, r2) = tokio::try_join!(recv_handle, send_handle)?;
-    r1?;
-    r2?;
+    info!("Chat ended");
     Ok(())
 }
 
-async fn recv_loop(socket: Arc<UdpSocket>) -> anyhow::Result<()> {
+async fn try_direct_or_relay(
+    client: HolePunchClient,
+    peer_id: &str,
+    peer_addr: SocketAddr,
+) -> anyhow::Result<()> {
+    match client.punch_to(peer_addr).await {
+        Ok(punched) => {
+            info!("Direct P2P connection to \"{peer_id}\" at {punched}");
+            let socket = client.socket();
+            println!("--- Direct P2P chat with {peer_id} at {punched} ---");
+
+            let recv = tokio::spawn(direct_recv_loop(socket.clone()));
+            let send = tokio::spawn(direct_send_loop(socket, punched));
+            let (r1, r2) = tokio::try_join!(recv, send)?;
+            r1?;
+            r2?;
+        }
+        Err(e) => {
+            info!("Hole punch failed ({e}), falling back to relay via server");
+            println!("--- Relay chat with {peer_id} (via server) ---");
+
+            let recv = tokio::spawn(relay_recv_loop(client.clone()));
+            let send = tokio::spawn(relay_send_loop(client, peer_id.to_owned()));
+            let (r1, r2) = tokio::try_join!(recv, send)?;
+            r1?;
+            r2?;
+        }
+    }
+    Ok(())
+}
+
+// -- Direct P2P mode (after successful hole punch) --
+
+async fn direct_recv_loop(socket: Arc<UdpSocket>) -> anyhow::Result<()> {
     let mut buf = vec![0u8; 4096];
     loop {
         let (len, from) = socket.recv_from(&mut buf).await?;
@@ -67,12 +90,11 @@ async fn recv_loop(socket: Arc<UdpSocket>) -> anyhow::Result<()> {
     }
 }
 
-async fn send_loop(
+async fn direct_send_loop(
     socket: Arc<UdpSocket>,
     peer_addr: SocketAddr,
 ) -> anyhow::Result<()> {
-    let stdin = tokio::io::stdin();
-    let mut reader = tokio::io::BufReader::new(stdin).lines();
+    let mut reader = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     loop {
         match reader.next_line().await {
             Ok(Some(line)) => {
@@ -86,10 +108,44 @@ async fn send_loop(
                 }
                 socket.send_to(trimmed.as_bytes(), peer_addr).await?;
             }
-            Ok(None) => {
-                warn!("stdin closed");
+            Ok(None) => break,
+            Err(e) => {
+                error!("stdin error: {e}");
                 break;
             }
+        }
+    }
+    Ok(())
+}
+
+// -- Relay mode (fallback when hole punch fails) --
+
+async fn relay_recv_loop(client: HolePunchClient) -> anyhow::Result<()> {
+    loop {
+        let (msg, from) = client.recv_any().await?;
+        if let Message::RelayData { data, .. } = msg {
+            let text = String::from_utf8_lossy(&data);
+            println!("\r[relay {}]: {}", from, text);
+        }
+    }
+}
+
+async fn relay_send_loop(client: HolePunchClient, peer_id: String) -> anyhow::Result<()> {
+    let mut reader = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        match reader.next_line().await {
+            Ok(Some(line)) => {
+                let trimmed = line.trim().to_string();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed == "/quit" {
+                    info!("Quitting.");
+                    std::process::exit(0);
+                }
+                client.relay_to(&peer_id, trimmed.into_bytes()).await?;
+            }
+            Ok(None) => break,
             Err(e) => {
                 error!("stdin error: {e}");
                 break;
